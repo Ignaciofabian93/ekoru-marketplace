@@ -8,9 +8,26 @@ export class ImpactCategoryBreakdown {
 
   @Field(() => String, {
     nullable: true,
-    description: 'Category name as it stood when the deal completed',
+    description:
+      'In the requested language; as it stood when the deal completed if the ' +
+      'category is gone',
   })
   categoryName?: string;
+
+  @Field(() => Int)
+  itemCount!: number;
+
+  @Field(() => Float)
+  co2SavingsKG!: number;
+
+  @Field(() => Float)
+  waterSavingsLT!: number;
+}
+
+@ObjectType('ImpactMonth')
+export class ImpactMonth {
+  @Field(() => Int, { description: '1 to 12, in UTC like the year' })
+  month!: number;
 
   @Field(() => Int)
   itemCount!: number;
@@ -79,6 +96,11 @@ export class SellerImpactYear {
     description: 'Highest-saving categories first',
   })
   byCategory!: ImpactCategoryBreakdown[];
+
+  @Field(() => [ImpactMonth], {
+    description: 'The twelve months in order, empty ones included',
+  })
+  byMonth!: ImpactMonth[];
 
   @Field(() => [ImpactHighlight], {
     description: 'The single biggest-saving items, highest first',

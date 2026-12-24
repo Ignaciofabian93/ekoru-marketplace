@@ -3,7 +3,11 @@ import { ImpactKind, ImpactRole, Language, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { ImpactService } from '../services/impact.service';
-import { SellerImpactYear } from './entities';
+import {
+  ImpactCategoryBreakdown,
+  ImpactMonth,
+  SellerImpactYear,
+} from './entities';
 
 /** One completed deal, as reported by the transactions subgraph. */
 export interface RecordDealImpactInput {
@@ -84,6 +88,7 @@ export class ImpactRecordsService {
     const categoryIds = [
       ...new Set(products.map((p) => p.productCategoryId).filter(Boolean)),
     ];
+    const names = await this.categoryNames(categoryIds);
     const impactByCategory = new Map<
       number,
       { co2: number; water: number; label: string | null }
@@ -93,7 +98,7 @@ export class ImpactRecordsService {
       impactByCategory.set(categoryId, {
         co2: result?.totalCo2SavingsKG ?? 0,
         water: result?.totalWaterSavingsLT ?? 0,
-        label: null,
+        label: names.get(categoryId) ?? null,
       });
     }
 
@@ -165,48 +170,94 @@ export class ImpactRecordsService {
   ): Promise<SellerImpactYear> {
     const where = { sellerId, year };
 
-    const [totals, byKind, categoryGroups, topRows] = await Promise.all([
-      this.prisma.sellerImpactRecord.aggregate({
-        where,
-        _sum: { co2SavingsKG: true, waterSavingsLT: true },
-        _count: { _all: true },
-      }),
-      this.prisma.sellerImpactRecord.groupBy({
-        by: ['kind'],
-        where,
-        _count: { _all: true },
-      }),
-      this.prisma.sellerImpactRecord.groupBy({
-        by: ['productCategoryId', 'categoryNameSnapshot'],
-        where,
-        _sum: { co2SavingsKG: true, waterSavingsLT: true },
-        _count: { _all: true },
-      }),
-      this.prisma.sellerImpactRecord.findMany({
-        where,
-        orderBy: { co2SavingsKG: 'desc' },
-        take: topItemsLimit,
-        select: {
-          productId: true,
-          productNameSnapshot: true,
-          kind: true,
-          role: true,
-          co2SavingsKG: true,
-          waterSavingsLT: true,
-          occurredAt: true,
-        },
-      }),
-    ]);
+    const [totals, byKind, categoryGroups, topRows, monthRows] =
+      await Promise.all([
+        this.prisma.sellerImpactRecord.aggregate({
+          where,
+          _sum: { co2SavingsKG: true, waterSavingsLT: true },
+          _count: { _all: true },
+        }),
+        this.prisma.sellerImpactRecord.groupBy({
+          by: ['kind'],
+          where,
+          _count: { _all: true },
+        }),
+        this.prisma.sellerImpactRecord.groupBy({
+          by: ['productCategoryId', 'categoryNameSnapshot'],
+          where,
+          _sum: { co2SavingsKG: true, waterSavingsLT: true },
+          _count: { _all: true },
+        }),
+        this.prisma.sellerImpactRecord.findMany({
+          where,
+          orderBy: { co2SavingsKG: 'desc' },
+          take: topItemsLimit,
+          select: {
+            productId: true,
+            productNameSnapshot: true,
+            kind: true,
+            role: true,
+            co2SavingsKG: true,
+            waterSavingsLT: true,
+            occurredAt: true,
+          },
+        }),
+        this.prisma.sellerImpactRecord.findMany({
+          where,
+          select: {
+            occurredAt: true,
+            co2SavingsKG: true,
+            waterSavingsLT: true,
+          },
+        }),
+      ]);
 
     const countOf = (kind: ImpactKind) =>
       byKind.find((k) => k.kind === kind)?._count._all ?? 0;
 
     const totalCo2 = totals._sum.co2SavingsKG ?? 0;
     const totalWater = totals._sum.waterSavingsLT ?? 0;
-    const [co2Messages, waterMessages] = await Promise.all([
+    const [co2Messages, waterMessages, names] = await Promise.all([
       this.equivalenceMessages('co2', totalCo2, language),
       this.equivalenceMessages('water', totalWater, language),
+      this.categoryNames(
+        categoryGroups.flatMap((group) => group.productCategoryId ?? []),
+        language,
+      ),
     ]);
+
+    // A category can come in two groups: records from before its name was
+    // saved (MOB-35) carry no snapshot.
+    const categories = new Map<string, ImpactCategoryBreakdown>();
+    for (const group of categoryGroups) {
+      const { productCategoryId: id, categoryNameSnapshot: snapshot } = group;
+      const key = String(id ?? snapshot);
+      const line = categories.get(key) ?? {
+        productCategoryId: id ?? undefined,
+        itemCount: 0,
+        co2SavingsKG: 0,
+        waterSavingsLT: 0,
+      };
+      line.categoryName ??=
+        (id === null ? undefined : names.get(id)) ?? snapshot ?? undefined;
+      line.itemCount += group._count._all;
+      line.co2SavingsKG += group._sum.co2SavingsKG ?? 0;
+      line.waterSavingsLT += group._sum.waterSavingsLT ?? 0;
+      categories.set(key, line);
+    }
+
+    const byMonth: ImpactMonth[] = Array.from({ length: 12 }, (_, index) => ({
+      month: index + 1,
+      itemCount: 0,
+      co2SavingsKG: 0,
+      waterSavingsLT: 0,
+    }));
+    for (const row of monthRows) {
+      const month = byMonth[row.occurredAt.getUTCMonth()];
+      month.itemCount += 1;
+      month.co2SavingsKG += row.co2SavingsKG;
+      month.waterSavingsLT += row.waterSavingsLT;
+    }
 
     return {
       year,
@@ -215,15 +266,10 @@ export class ImpactRecordsService {
       totalItems: totals._count._all,
       salesCount: countOf(ImpactKind.SALE),
       exchangesCount: countOf(ImpactKind.EXCHANGE),
-      byCategory: categoryGroups
-        .map((group) => ({
-          productCategoryId: group.productCategoryId ?? undefined,
-          categoryName: group.categoryNameSnapshot ?? undefined,
-          itemCount: group._count._all,
-          co2SavingsKG: group._sum.co2SavingsKG ?? 0,
-          waterSavingsLT: group._sum.waterSavingsLT ?? 0,
-        }))
-        .sort((a, b) => b.co2SavingsKG - a.co2SavingsKG),
+      byCategory: [...categories.values()].sort(
+        (a, b) => b.co2SavingsKG - a.co2SavingsKG,
+      ),
+      byMonth,
       topItems: topRows.map((row) => ({
         productId: row.productId ?? undefined,
         productName: row.productNameSnapshot ?? undefined,
@@ -236,6 +282,29 @@ export class ImpactRecordsService {
       co2Messages,
       waterMessages,
     };
+  }
+
+  /** Category names by id, in Spanish where the language has none. */
+  private async categoryNames(
+    ids: number[],
+    language: Language = Language.ES,
+  ): Promise<Map<number, string>> {
+    if (ids.length === 0) return new Map();
+
+    const rows = await this.prisma.productCategoryTranslation.findMany({
+      where: {
+        productCategoryId: { in: [...new Set(ids)] },
+        language: { in: [language, Language.ES] },
+      },
+      select: { productCategoryId: true, language: true, name: true },
+    });
+    const names = new Map<number, string>();
+    for (const row of rows) {
+      if (row.language === language || !names.has(row.productCategoryId)) {
+        names.set(row.productCategoryId, row.name);
+      }
+    }
+    return names;
   }
 
   /**

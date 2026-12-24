@@ -12,6 +12,9 @@ describe('ImpactRecordsService', () => {
   let calculateCategoryImpact: jest.Mock;
   let co2FindFirst: jest.Mock;
   let waterFindFirst: jest.Mock;
+  let groupBy: jest.Mock;
+  let recordFindMany: jest.Mock;
+  let translationFindMany: jest.Mock;
 
   /** Two products in two categories with different impact figures. */
   const PRODUCTS = [
@@ -35,6 +38,13 @@ describe('ImpactRecordsService', () => {
     createMany = jest.fn().mockResolvedValue({ count: 2 });
     co2FindFirst = jest.fn().mockResolvedValue(null);
     waterFindFirst = jest.fn().mockResolvedValue(null);
+    groupBy = jest.fn().mockResolvedValue([]);
+    recordFindMany = jest.fn().mockResolvedValue([]);
+    translationFindMany = jest
+      .fn()
+      .mockResolvedValue([
+        { productCategoryId: 10, language: 'ES', name: 'Bicicletas' },
+      ]);
     calculateCategoryImpact = jest
       .fn()
       .mockImplementation((categoryId: number) =>
@@ -50,13 +60,14 @@ describe('ImpactRecordsService', () => {
             product: { findMany: productFindMany },
             sellerImpactRecord: {
               createMany,
-              groupBy: jest.fn().mockResolvedValue([]),
+              groupBy,
               aggregate: jest.fn().mockResolvedValue({
                 _sum: { co2SavingsKG: 12, waterSavingsLT: 800 },
                 _count: { _all: 2 },
               }),
-              findMany: jest.fn().mockResolvedValue([]),
+              findMany: recordFindMany,
             },
+            productCategoryTranslation: { findMany: translationFindMany },
             co2ImpactMessage: { findFirst: co2FindFirst },
             waterImpactMessage: { findFirst: waterFindFirst },
           },
@@ -111,6 +122,7 @@ describe('ImpactRecordsService', () => {
           productId: 1,
           productCategoryId: 10,
           productNameSnapshot: 'Bicicleta urbana',
+          categoryNameSnapshot: 'Bicicletas',
           dealId: 57,
         }),
       );
@@ -279,6 +291,77 @@ describe('ImpactRecordsService', () => {
       const result = await service.impactForYear('seller-1', 2026, 5, 'EN');
 
       expect(result.co2Messages[0]).toBe('Like not driving 50 km');
+    });
+
+    it('names each category once, translated or as it was saved (MOB-35)', async () => {
+      const group = (
+        productCategoryId: number | null,
+        categoryNameSnapshot: string | null,
+        co2SavingsKG: number,
+      ) => ({
+        productCategoryId,
+        categoryNameSnapshot,
+        _count: { _all: 1 },
+        _sum: { co2SavingsKG, waterSavingsLT: 100 },
+      });
+      groupBy.mockImplementation(({ by }: { by: string[] }) =>
+        Promise.resolve(
+          by.includes('kind')
+            ? []
+            : [
+                group(10, null, 12),
+                group(10, 'Bicicletas', 12),
+                group(null, 'Cámaras', 5),
+              ],
+        ),
+      );
+      translationFindMany.mockResolvedValue([
+        { productCategoryId: 10, language: 'EN', name: 'Bicycles' },
+        { productCategoryId: 10, language: 'ES', name: 'Bicicletas' },
+      ]);
+
+      const { byCategory } = await service.impactForYear(
+        'seller-1',
+        2026,
+        5,
+        'EN',
+      );
+
+      expect(byCategory).toEqual([
+        expect.objectContaining({
+          productCategoryId: 10,
+          categoryName: 'Bicycles',
+          itemCount: 2,
+          co2SavingsKG: 24,
+        }),
+        expect.objectContaining({ categoryName: 'Cámaras', itemCount: 1 }),
+      ]);
+    });
+
+    it('adds up the savings of each month, empty ones included (MOB-35)', async () => {
+      const row = (occurredAt: string) => ({
+        occurredAt: new Date(occurredAt),
+        co2SavingsKG: 2,
+        waterSavingsLT: 50,
+      });
+      recordFindMany.mockImplementation(({ take }: { take?: number }) =>
+        Promise.resolve(
+          take
+            ? []
+            : [row('2026-03-04T10:00:00Z'), row('2026-03-31T23:59:00Z')],
+        ),
+      );
+
+      const { byMonth } = await service.impactForYear('seller-1', 2026);
+
+      expect(byMonth).toHaveLength(12);
+      expect(byMonth[2]).toEqual({
+        month: 3,
+        itemCount: 2,
+        co2SavingsKG: 4,
+        waterSavingsLT: 100,
+      });
+      expect(byMonth[0].itemCount).toBe(0);
     });
 
     it('returns no lines when no bucket covers the total', async () => {
