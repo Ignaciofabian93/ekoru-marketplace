@@ -244,7 +244,7 @@ describe('ProductsService', () => {
 
       expect(prismaService.product.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          orderBy: { price: 'asc' },
+          orderBy: [{ price: 'asc' }, { id: 'desc' }],
         }),
       );
     });

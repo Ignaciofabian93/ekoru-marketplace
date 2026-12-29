@@ -737,11 +737,13 @@ export class ProductsService {
   };
 
   /**
-   * Build Prisma orderBy clause from sort input
+   * Build Prisma orderBy clause from sort input. The id settles ties: without
+   * it, one of two products at the same price could show on two pages and the
+   * other on none.
    */
   private buildOrderBy(
     sort?: ProductSortInput,
-  ): Prisma.ProductOrderByWithRelationInput {
+  ): Prisma.ProductOrderByWithRelationInput[] {
     const field = sort?.field
       ? ProductsService.SORTABLE_FIELDS[
           sort.field.replace(/_/g, '').toLowerCase()
@@ -749,11 +751,11 @@ export class ProductsService {
       : undefined;
 
     if (!field) {
-      return { createdAt: 'desc' };
+      return [{ createdAt: 'desc' }, { id: 'desc' }];
     }
 
     const order = sort?.order?.toLowerCase() === 'asc' ? 'asc' : 'desc';
-    return { [field]: order };
+    return [{ [field]: order }, { id: 'desc' }];
   }
 
   /**
